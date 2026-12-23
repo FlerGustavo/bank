@@ -1,7 +1,7 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
-import { supabase } from '@/lib/supabase';
+import React, { startTransition, useEffect, useMemo, useState } from 'react';
+import { getSupabaseClient } from '@/lib/supabase';
 import {
   LayoutDashboard,
   Receipt,
@@ -87,7 +87,7 @@ const addMonths = (ym: string, offset: number) => {
 export default function FinancasPage() {
   const [tab, setTab] = useState<Tab>('geral');
   const [loading, setLoading] = useState(true);
-  const [month, setMonth] = useState(currentMonthStr());
+  const [month, setMonth] = useState('');
 
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [transactions, setTransactions] = useState<Transaction[]>([]);
@@ -133,28 +133,35 @@ export default function FinancasPage() {
 
   async function loadAll() {
     setLoading(true);
-    const [a, t, i, g, c, s] = await Promise.all([
-      supabase.from('accounts').select('*').order('created_at', { ascending: true }),
-      supabase.from('transactions').select('*').order('purchase_date', { ascending: false }),
-      supabase.from('investments').select('*').order('created_at', { ascending: true }),
-      supabase.from('goals').select('*').order('created_at', { ascending: true }),
-      supabase.from('categories').select('*').order('name', { ascending: true }),
-      supabase.from('app_settings').select('*').eq('id', 1).single(),
-    ]);
+    try {
+      const supabase = getSupabaseClient();
+      const [a, t, i, g, c, s] = await Promise.all([
+        supabase.from('accounts').select('*').order('created_at', { ascending: true }),
+        supabase.from('transactions').select('*').order('purchase_date', { ascending: false }),
+        supabase.from('investments').select('*').order('created_at', { ascending: true }),
+        supabase.from('goals').select('*').order('created_at', { ascending: true }),
+        supabase.from('categories').select('*').order('name', { ascending: true }),
+        supabase.from('app_settings').select('*').eq('id', 1).single(),
+      ]);
 
-    if (a.data) {
-      setAccounts(a.data);
-      if (!txAccount && a.data.length > 0) setTxAccount(a.data[0].id);
+      if (a.data) {
+        setAccounts(a.data);
+        if (!txAccount && a.data.length > 0) setTxAccount(a.data[0].id);
+      }
+      if (t.data) setTransactions(t.data);
+      if (i.data) setInvestments(i.data);
+      if (g.data) setGoals(g.data);
+      if (c.data) setCategories(c.data);
+      if (s.data?.risk_profile) setRiskProfile(s.data.risk_profile);
+    } catch (error) {
+      console.error('Erro ao carregar dados do Supabase:', error);
+    } finally {
+      setLoading(false);
     }
-    if (t.data) setTransactions(t.data);
-    if (i.data) setInvestments(i.data);
-    if (g.data) setGoals(g.data);
-    if (c.data) setCategories(c.data);
-    if (s.data?.risk_profile) setRiskProfile(s.data.risk_profile);
-    setLoading(false);
   }
 
   useEffect(() => {
+    startTransition(() => setMonth(currentMonthStr()));
     loadAll();
     const savedKey = typeof window !== 'undefined' ? sessionStorage.getItem('wa_key') : '';
     if (savedKey) setWaKey(savedKey);
@@ -285,233 +292,308 @@ export default function FinancasPage() {
     const moveAmount = Math.min(Number(recommendation.sourceAccount.balance), recommendation.amount);
     if (moveAmount <= 0) return;
 
-    await supabase
-      .from('accounts')
-      .update({ balance: Number(recommendation.sourceAccount.balance) - moveAmount })
-      .eq('id', recommendation.sourceAccount.id);
+    try {
+      const supabase = getSupabaseClient();
+      await supabase
+        .from('accounts')
+        .update({ balance: Number(recommendation.sourceAccount.balance) - moveAmount })
+        .eq('id', recommendation.sourceAccount.id);
 
-    await supabase
-      .from('investments')
-      .update({ current_value: Number(recommendation.targetInvestment.current_value) + moveAmount })
-      .eq('id', recommendation.targetInvestment.id);
+      await supabase
+        .from('investments')
+        .update({ current_value: Number(recommendation.targetInvestment.current_value) + moveAmount })
+        .eq('id', recommendation.targetInvestment.id);
 
-    loadAll();
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao aplicar recomendação:', error);
+    }
   }
 
   async function updateRiskProfile(profile: RiskProfile) {
-    setRiskProfile(profile);
-    await supabase.from('app_settings').upsert({ id: 1, risk_profile: profile });
+    try {
+      const supabase = getSupabaseClient();
+      setRiskProfile(profile);
+      await supabase.from('app_settings').upsert({ id: 1, risk_profile: profile });
+    } catch (error) {
+      console.error('Erro ao atualizar perfil de risco:', error);
+    }
   }
 
   // Criar gasto + parcelamento automático + débito em tempo real
   async function handleAddTx(e: React.FormEvent) {
     e.preventDefault();
-    const amount = parseFloat(txAmount.replace(',', '.'));
-    if (!txDesc.trim() || isNaN(amount) || amount <= 0 || !txAccount) return;
+    try {
+      const supabase = getSupabaseClient();
+      const amount = parseFloat(txAmount.replace(',', '.'));
+      if (!txDesc.trim() || isNaN(amount) || amount <= 0 || !txAccount) return;
 
-    const acc = accounts.find((a) => a.id === txAccount);
-    if (!acc) return;
+      const acc = accounts.find((a) => a.id === txAccount);
+      if (!acc) return;
 
-    const isCard = acc.type === 'cartao';
-    const totalInst = isCard ? Math.max(1, parseInt(txInst, 10) || 1) : 1;
-    const today = new Date();
-    const purchaseDate = today.toISOString().split('T')[0];
+      const isCard = acc.type === 'cartao';
+      const totalInst = isCard ? Math.max(1, parseInt(txInst, 10) || 1) : 1;
+      const today = new Date();
+      const purchaseDate = today.toISOString().split('T')[0];
 
-    let y = today.getFullYear();
-    let m = today.getMonth() + 1;
-    if (isCard && today.getDate() >= (acc.closing_day || 2)) {
-      m += 1;
-      if (m > 12) {
-        m = 1;
-        y += 1;
+      let y = today.getFullYear();
+      let m = today.getMonth() + 1;
+      if (isCard && today.getDate() >= (acc.closing_day || 2)) {
+        m += 1;
+        if (m > 12) {
+          m = 1;
+          y += 1;
+        }
       }
+      const baseMonth = `${y}-${String(m).padStart(2, '0')}`;
+      const partValue = Number((amount / totalInst).toFixed(2));
+      const groupId = totalInst > 1 ? crypto.randomUUID() : null;
+
+      const rows = Array.from({ length: totalInst }, (_, idx) => ({
+        description: txDesc.trim(),
+        amount: partValue,
+        type: 'gasto',
+        category: txCat,
+        account_id: acc.id,
+        purchase_date: purchaseDate,
+        billing_month: addMonths(baseMonth, idx),
+        origin: 'app',
+        installment_current: idx + 1,
+        installment_total: totalInst,
+        installment_group_id: groupId,
+        paid: !isCard,
+      }));
+
+      await supabase.from('transactions').insert(rows);
+
+      if (!isCard) {
+        await supabase
+          .from('accounts')
+          .update({ balance: Number(acc.balance) - amount })
+          .eq('id', acc.id);
+      }
+
+      setTxDesc('');
+      setTxAmount('');
+      setTxInst('1');
+      setShowTxModal(false);
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao adicionar gasto:', error);
     }
-    const baseMonth = `${y}-${String(m).padStart(2, '0')}`;
-    const partValue = Number((amount / totalInst).toFixed(2));
-    const groupId = totalInst > 1 ? crypto.randomUUID() : null;
-
-    const rows = Array.from({ length: totalInst }, (_, idx) => ({
-      description: txDesc.trim(),
-      amount: partValue,
-      type: 'gasto',
-      category: txCat,
-      account_id: acc.id,
-      purchase_date: purchaseDate,
-      billing_month: addMonths(baseMonth, idx),
-      origin: 'app',
-      installment_current: idx + 1,
-      installment_total: totalInst,
-      installment_group_id: groupId,
-      paid: !isCard,
-    }));
-
-    await supabase.from('transactions').insert(rows);
-
-    if (!isCard) {
-      await supabase
-        .from('accounts')
-        .update({ balance: Number(acc.balance) - amount })
-        .eq('id', acc.id);
-    }
-
-    setTxDesc('');
-    setTxAmount('');
-    setTxInst('1');
-    setShowTxModal(false);
-    loadAll();
   }
 
   // Excluir gasto com estorno automático na conta corrente ou parcelamento inteiro
   async function handleDeleteTx(tx: Transaction) {
-    const acc = accounts.find((a) => a.id === tx.account_id);
+    try {
+      const supabase = getSupabaseClient();
+      const acc = accounts.find((a) => a.id === tx.account_id);
 
-    if (tx.installment_total > 1 && tx.installment_group_id) {
-      const deleteAll = window.confirm(
-        `Esse gasto faz parte de ${tx.installment_total} parcelas.\n\nOK = Excluir TODAS as parcelas\nCancelar = Excluir só esta (${tx.installment_current}/${tx.installment_total})`
-      );
-      if (deleteAll) {
-        await supabase.from('transactions').delete().eq('installment_group_id', tx.installment_group_id);
+      if (tx.installment_total > 1 && tx.installment_group_id) {
+        const deleteAll = window.confirm(
+          `Esse gasto faz parte de ${tx.installment_total} parcelas.\n\nOK = Excluir TODAS as parcelas\nCancelar = Excluir só esta (${tx.installment_current}/${tx.installment_total})`
+        );
+        if (deleteAll) {
+          await supabase.from('transactions').delete().eq('installment_group_id', tx.installment_group_id);
+        } else {
+          await supabase.from('transactions').delete().eq('id', tx.id);
+        }
       } else {
         await supabase.from('transactions').delete().eq('id', tx.id);
+        if (acc && acc.type === 'conta') {
+          await supabase
+            .from('accounts')
+            .update({ balance: Number(acc.balance) + Number(tx.amount) })
+            .eq('id', acc.id);
+        }
       }
-    } else {
-      await supabase.from('transactions').delete().eq('id', tx.id);
-      if (acc && acc.type === 'conta') {
-        await supabase
-          .from('accounts')
-          .update({ balance: Number(acc.balance) + Number(tx.amount) })
-          .eq('id', acc.id);
-      }
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao excluir gasto:', error);
     }
-    loadAll();
   }
 
   // Pagar fatura de um cartão no mês selecionado
   async function handlePayInvoice(cardId: string, invoiceAmount: number) {
     if (invoiceAmount <= 0) return;
-    const debitAccounts = accounts.filter((a) => a.type === 'conta');
-    if (debitAccounts.length === 0) {
-      alert('Cadastre uma conta corrente primeiro para debitar o pagamento da fatura.');
-      return;
+    try {
+      const supabase = getSupabaseClient();
+      const debitAccounts = accounts.filter((a) => a.type === 'conta');
+      if (debitAccounts.length === 0) {
+        alert('Cadastre uma conta corrente primeiro para debitar o pagamento da fatura.');
+        return;
+      }
+      const payer = debitAccounts[0];
+      if (!window.confirm(`Pagar fatura de ${fmt(invoiceAmount)} usando o saldo de "${payer.name}"?`)) return;
+
+      await supabase
+        .from('transactions')
+        .update({ paid: true })
+        .eq('account_id', cardId)
+        .eq('billing_month', month)
+        .eq('paid', false);
+
+      await supabase
+        .from('accounts')
+        .update({ balance: Number(payer.balance) - invoiceAmount })
+        .eq('id', payer.id);
+
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao pagar fatura:', error);
     }
-    const payer = debitAccounts[0];
-    if (!window.confirm(`Pagar fatura de ${fmt(invoiceAmount)} usando o saldo de "${payer.name}"?`)) return;
-
-    await supabase
-      .from('transactions')
-      .update({ paid: true })
-      .eq('account_id', cardId)
-      .eq('billing_month', month)
-      .eq('paid', false);
-
-    await supabase
-      .from('accounts')
-      .update({ balance: Number(payer.balance) - invoiceAmount })
-      .eq('id', payer.id);
-
-    loadAll();
   }
 
   // Contas e Cartões
   async function handleAddAccount(e: React.FormEvent) {
     e.preventDefault();
-    if (!accName.trim()) return;
-    await supabase.from('accounts').insert({
-      name: accName.trim(),
-      type: accType,
-      balance: accType === 'conta' ? parseFloat(accBalance.replace(',', '.')) || 0 : 0,
-      credit_limit: accType === 'cartao' ? parseFloat(accLimit.replace(',', '.')) || 0 : 0,
-      closing_day: parseInt(accClose, 10) || 2,
-      due_day: parseInt(accDue, 10) || 11,
-    });
-    setAccName('');
-    setAccBalance('');
-    setAccLimit('');
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      if (!accName.trim()) return;
+      await supabase.from('accounts').insert({
+        name: accName.trim(),
+        type: accType,
+        balance: accType === 'conta' ? parseFloat(accBalance.replace(',', '.')) || 0 : 0,
+        credit_limit: accType === 'cartao' ? parseFloat(accLimit.replace(',', '.')) || 0 : 0,
+        closing_day: parseInt(accClose, 10) || 2,
+        due_day: parseInt(accDue, 10) || 11,
+      });
+      setAccName('');
+      setAccBalance('');
+      setAccLimit('');
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao adicionar conta:', error);
+    }
   }
 
   async function handleUpdateBalance(acc: Account) {
-    const val = window.prompt(`Novo saldo real em ${acc.name}:`, String(acc.balance));
-    if (val === null) return;
-    const parsed = parseFloat(val.replace(',', '.'));
-    if (isNaN(parsed)) return;
-    await supabase.from('accounts').update({ balance: parsed }).eq('id', acc.id);
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      const val = window.prompt(`Novo saldo real em ${acc.name}:`, String(acc.balance));
+      if (val === null) return;
+      const parsed = parseFloat(val.replace(',', '.'));
+      if (isNaN(parsed)) return;
+      await supabase.from('accounts').update({ balance: parsed }).eq('id', acc.id);
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao atualizar saldo:', error);
+    }
   }
 
   async function handleDeleteAccount(id: string) {
-    if (!window.confirm('Excluir esta conta/cartão e todos os lançamentos ligados a ela?')) return;
-    await supabase.from('accounts').delete().eq('id', id);
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      if (!window.confirm('Excluir esta conta/cartão e todos os lançamentos ligados a ela?')) return;
+      await supabase.from('accounts').delete().eq('id', id);
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao excluir conta:', error);
+    }
   }
 
   // Investimentos
   async function handleAddInvestment(e: React.FormEvent) {
     e.preventDefault();
-    if (!invName.trim()) return;
-    await supabase.from('investments').insert({
-      name: invName.trim(),
-      asset_class: invClass,
-      current_value: parseFloat(invValue.replace(',', '.')) || 0,
-      cdi_rate: invClass === 'cofrinho' ? parseFloat(invCdi.replace(',', '.')) || 100 : 0,
-      ceiling_amount: invClass === 'cofrinho' ? parseFloat(invCeiling.replace(',', '.')) || 0 : 0,
-      shares: parseFloat(invShares.replace(',', '.')) || 0,
-      monthly_dividend: parseFloat(invDiv.replace(',', '.')) || 0,
-    });
-    setInvName('');
-    setInvValue('');
-    setInvShares('');
-    setInvDiv('');
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      if (!invName.trim()) return;
+      await supabase.from('investments').insert({
+        name: invName.trim(),
+        asset_class: invClass,
+        current_value: parseFloat(invValue.replace(',', '.')) || 0,
+        cdi_rate: invClass === 'cofrinho' ? parseFloat(invCdi.replace(',', '.')) || 100 : 0,
+        ceiling_amount: invClass === 'cofrinho' ? parseFloat(invCeiling.replace(',', '.')) || 0 : 0,
+        shares: parseFloat(invShares.replace(',', '.')) || 0,
+        monthly_dividend: parseFloat(invDiv.replace(',', '.')) || 0,
+      });
+      setInvName('');
+      setInvValue('');
+      setInvShares('');
+      setInvDiv('');
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao adicionar investimento:', error);
+    }
   }
 
   async function handleUpdateInvestmentValue(inv: Investment) {
-    const val = window.prompt(`Novo valor atualizado de ${inv.name}:`, String(inv.current_value));
-    if (val === null) return;
-    const parsed = parseFloat(val.replace(',', '.'));
-    if (isNaN(parsed)) return;
-    await supabase.from('investments').update({ current_value: parsed }).eq('id', inv.id);
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      const val = window.prompt(`Novo valor atualizado de ${inv.name}:`, String(inv.current_value));
+      if (val === null) return;
+      const parsed = parseFloat(val.replace(',', '.'));
+      if (isNaN(parsed)) return;
+      await supabase.from('investments').update({ current_value: parsed }).eq('id', inv.id);
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao atualizar investimento:', error);
+    }
   }
 
   async function handleDeleteInvestment(id: string) {
-    if (!window.confirm('Excluir este investimento?')) return;
-    await supabase.from('investments').delete().eq('id', id);
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      if (!window.confirm('Excluir este investimento?')) return;
+      await supabase.from('investments').delete().eq('id', id);
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao excluir investimento:', error);
+    }
   }
 
   // Metas
   async function handleAddGoal(e: React.FormEvent) {
     e.preventDefault();
-    if (!goalTitle.trim()) return;
-    await supabase.from('goals').insert({
-      title: goalTitle.trim(),
-      target_amount: parseFloat(goalTarget.replace(',', '.')) || 1000,
-      current_amount: parseFloat(goalCurrent.replace(',', '.')) || 0,
-    });
-    setGoalTitle('');
-    setGoalTarget('');
-    setGoalCurrent('');
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      if (!goalTitle.trim()) return;
+      await supabase.from('goals').insert({
+        title: goalTitle.trim(),
+        target_amount: parseFloat(goalTarget.replace(',', '.')) || 1000,
+        current_amount: parseFloat(goalCurrent.replace(',', '.')) || 0,
+      });
+      setGoalTitle('');
+      setGoalTarget('');
+      setGoalCurrent('');
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao adicionar meta:', error);
+    }
   }
 
   async function handleDeleteGoal(id: string) {
-    await supabase.from('goals').delete().eq('id', id);
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      await supabase.from('goals').delete().eq('id', id);
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao excluir meta:', error);
+    }
   }
 
   // Categorias
   async function handleAddCategory(e: React.FormEvent) {
     e.preventDefault();
-    if (!newCat.trim()) return;
-    await supabase.from('categories').insert({ name: newCat.trim() });
-    setNewCat('');
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      if (!newCat.trim()) return;
+      await supabase.from('categories').insert({ name: newCat.trim() });
+      setNewCat('');
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao adicionar categoria:', error);
+    }
   }
 
   async function handleDeleteCategory(id: string) {
-    await supabase.from('categories').delete().eq('id', id);
-    loadAll();
+    try {
+      const supabase = getSupabaseClient();
+      await supabase.from('categories').delete().eq('id', id);
+      await loadAll();
+    } catch (error) {
+      console.error('Erro ao excluir categoria:', error);
+    }
   }
 
   // Testar rota real do WhatsApp
